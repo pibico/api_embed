@@ -31,10 +31,12 @@ from typing import List, Optional, Tuple
 
 import httpx
 
+from app import hub_ratelimit as rl
+
 logger = logging.getLogger(__name__)
 
 _E5_PREFIXES = ("query: ", "passage: ")
-_RETRY_STATUS = {408, 409, 425, 429, 500, 502, 503, 504}
+_RETRY_STATUS = rl.RETRY_STATUS   # incluye 529 (sobrecarga de la plataforma)
 
 
 class RemoteBackendError(Exception):
@@ -83,6 +85,8 @@ class RemoteBackend:
         rerank_max_chars: int = 6000,
         transport: Optional[httpx.AsyncBaseTransport] = None,
         sleep=asyncio.sleep,
+        rate: float = 0.0,   # peticiones/s por modelo y proceso; 0 = sin límite (from_env pone 2)
+        burst: int = 4,
     ):
         if not base_url or not api_key:
             raise RuntimeError(
@@ -101,6 +105,8 @@ class RemoteBackend:
         self._concurrency = max(1, concurrency)
         self._sem: Optional[asyncio.Semaphore] = None  # se crea en el bucle que lo usa
         self._sleep = sleep
+        self._rate = rate
+        self._burst = burst
         self._http = httpx.AsyncClient(
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
             timeout=timeout,
@@ -121,6 +127,8 @@ class RemoteBackend:
             retries=_env_int("EMBED_REMOTE_RETRIES", 5),
             embed_max_chars=_env_int("EMBED_REMOTE_MAX_CHARS", 24000),
             rerank_max_chars=_env_int("RERANK_REMOTE_MAX_CHARS", 6000),
+            rate=_env_float("EMBED_REMOTE_RATE", 2.0),
+            burst=_env_int("EMBED_REMOTE_BURST", 4),
         )
 
     async def aclose(self) -> None:
@@ -132,12 +140,15 @@ class RemoteBackend:
             self._sem = asyncio.Semaphore(self._concurrency)
         url = f"{self.base_url}{path}"
         last = ""
+        lim = rl.limiter_for(str(payload.get("model", "")), self._rate, self._burst)
         for intento in range(self.retries + 1):
             espera = None
+            await lim.acquire()   # tasa por modelo (IONOS: 5/s por contrato y modelo)
             try:
                 async with self._sem:
                     resp = await self._http.post(url, json=payload)
                 if resp.status_code < 400:
+                    rl.note_response(lim, resp.headers)
                     return resp.json()
                 last = f"HTTP {resp.status_code}: {resp.text[:200]}"
                 if resp.status_code not in _RETRY_STATUS:
@@ -145,9 +156,9 @@ class RemoteBackend:
                     # entrada inválida del llamante -> 400; clave/modelo/ruta mal -> 502 (es nuestro)
                     estado = 400 if resp.status_code in (400, 413, 422) else 502
                     raise RemoteBackendError(f"el proveedor rechazó {path}: {last}", estado)
-                ra = resp.headers.get("retry-after")
-                if ra and ra.replace(".", "", 1).isdigit():
-                    espera = min(float(ra), 30.0)
+                espera = rl.retry_after(resp.headers)
+                if resp.status_code in (429, 529):
+                    lim.penalize(espera if espera is not None else 1.0)   # todo el proceso espera
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 last = f"{type(exc).__name__}: {exc}"
             if intento >= self.retries:
