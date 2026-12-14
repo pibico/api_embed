@@ -46,11 +46,25 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-import torch  # noqa: E402
+# EMBED_BACKEND=local (por defecto): los modelos se cargan en esta máquina.
+# EMBED_BACKEND=remote: vectores y rerank salen de una API compatible con OpenAI
+# (IONOS AI Model Hub) y ni torch ni sentence-transformers hacen falta ni se importan.
+EMBED_BACKEND = os.getenv('EMBED_BACKEND', 'local').strip().lower()
+if EMBED_BACKEND not in ('local', 'remote'):
+    raise RuntimeError(f"EMBED_BACKEND debe ser 'local' o 'remote', no {EMBED_BACKEND!r}")
+REMOTE = EMBED_BACKEND == 'remote'
 
-GPU_AVAILABLE = torch.cuda.is_available()
-GPU_DEVICE = 'cuda:0' if GPU_AVAILABLE else 'cpu'
-logger.info(f"GPU Status: Available={GPU_AVAILABLE}, Device={GPU_DEVICE}")
+if REMOTE:
+    torch = None
+    GPU_AVAILABLE = False
+    GPU_DEVICE = 'remote'
+    logger.info("Backend remoto: sin GPU ni modelos locales")
+else:
+    import torch  # noqa: E402
+
+    GPU_AVAILABLE = torch.cuda.is_available()
+    GPU_DEVICE = 'cuda:0' if GPU_AVAILABLE else 'cpu'
+    logger.info(f"GPU Status: Available={GPU_AVAILABLE}, Device={GPU_DEVICE}")
 
 # Proxy prefix — NGINX forwards /embed/* as-is to this app
 PROXY_PREFIX = os.getenv('ROOT_PATH', '')
@@ -70,8 +84,19 @@ app = FastAPI(
 
 router = APIRouter(prefix=f"{PROXY_PREFIX}/api/v1")
 
-API_TOKEN = "mi-embedding"
+_LEGACY_TOKEN = "mi-embedding"
+# La clave de servicio va en el entorno. El valor heredado sigue valiendo en una caja
+# con backend local para no cambiar las ya desplegadas, pero una caja nueva (remota)
+# no arranca con una clave conocida.
+API_TOKEN = os.getenv("EMBED_API_KEY") or _LEGACY_TOKEN
+if REMOTE and API_TOKEN == _LEGACY_TOKEN:
+    raise RuntimeError("EMBED_BACKEND=remote exige EMBED_API_KEY propia en el entorno")
 START_TIME = datetime.now()
+
+_REMOTE = None
+if REMOTE:
+    from app.remote_backend import RemoteBackend, RemoteBackendError  # noqa: E402
+    _REMOTE = RemoteBackend.from_env()
 
 
 def verify_api_key(x_api_key: str = Header(..., alias="X-API-Key")):
@@ -144,6 +169,19 @@ def _get_e5_model():
     return _E5_MODEL
 
 
+def _embed_name() -> str:
+    return _REMOTE.embed_model if REMOTE else _E5_NAME
+
+
+def _embed_version() -> str:
+    # El proveedor no publica un hash de pesos: el nombre del modelo es la identidad.
+    return f"{_REMOTE.embed_model}@remote" if REMOTE else _e5_model_version()
+
+
+def _rerank_name() -> str:
+    return _REMOTE.rerank_model if REMOTE else _RERANK_NAME
+
+
 class VectorsRequest(BaseModel):
     texts: List[str]
     model: Optional[str] = None  # advisory; this endpoint always serves e5-large
@@ -201,9 +239,25 @@ async def generate_vectors(req: VectorsRequest, _: bool = Depends(verify_api_key
     embeddings."""
     if not req.texts:
         return {
-            "vectors": [], "model": _E5_NAME,
-            "model_version": _e5_model_version(),
+            "vectors": [], "model": _embed_name(),
+            "model_version": _embed_version(),
             "dim": 1024, "truncated": [],
+        }
+    if REMOTE:
+        try:
+            vectors, truncated = await _REMOTE.embed(list(req.texts))
+        except RemoteBackendError as exc:
+            logger.error("vectors (remoto): %s", exc)
+            raise HTTPException(status_code=exc.status, detail=str(exc))
+        if any(truncated):
+            logger.info("vectors: %d/%d texts exceeded the remote max chars and were cut",
+                        sum(1 for x in truncated if x), len(truncated))
+        return {
+            "vectors": vectors,
+            "model": _embed_name(),
+            "model_version": _embed_version(),
+            "dim": (len(vectors[0]) if vectors else 1024),
+            "truncated": truncated,
         }
     import anyio
 
@@ -272,7 +326,14 @@ async def rerank_passages(req: RerankRequest, _: bool = Depends(verify_api_key))
     """Score each passage against the query with the cross-encoder.
     Returns {scores, model}; scores align 1:1 with req.passages."""
     if not req.passages:
-        return {"scores": [], "model": _RERANK_NAME}
+        return {"scores": [], "model": _rerank_name()}
+    if REMOTE:
+        try:
+            scores = await _REMOTE.rerank(req.query, list(req.passages))
+        except RemoteBackendError as exc:
+            logger.error("rerank (remoto): %s", exc)
+            raise HTTPException(status_code=exc.status, detail=str(exc))
+        return {"scores": scores, "model": _rerank_name()}
     import anyio
     pairs = [[req.query, (p or "")[:2000]] for p in req.passages]
 
@@ -311,14 +372,15 @@ async def health():
         "status": "healthy",
         "service": "api_embed",
         "version": "3.0.0",
+        "backend": EMBED_BACKEND,
         "endpoints": {
             "embeddings": {
-                "model": _E5_NAME,
+                "model": _embed_name(),
                 "dim": 1024,
                 "path": f"{PROXY_PREFIX}/api/v1/vectors",
             },
             "rerank": {
-                "model": _RERANK_NAME,
+                "model": _rerank_name(),
                 "path": f"{PROXY_PREFIX}/api/v1/rerank",
             },
         },
